@@ -80,6 +80,10 @@ fn main() {
             }
             return;
         }
+        // Nothing to close: don't start a launcher (the installer runs --exit and waits for it).
+        if args.first().map(String::as_str) == Some("--exit") {
+            return;
+        }
     }
     if let Err(e) = ui::run(args.iter().any(|a| a == "--show")) {
         let msg = windows::core::HSTRING::from(format!("LiteLaunch: {e}"));

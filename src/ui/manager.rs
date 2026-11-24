@@ -461,7 +461,7 @@ impl M {
                 Builtin::Shell,
                 "Командная строка",
                 '\u{E756}',
-                "Выполняет команду PowerShell в Windows Terminal: «> ipconfig». Помнит историю команд, Ctrl+Shift+Enter запускает от имени администратора.",
+                "Выполняет команду PowerShell в терминале (lite-term или Windows Terminal): «> ipconfig». Помнит историю команд, Ctrl+Shift+Enter запускает от имени администратора.",
             ),
         ]
     }

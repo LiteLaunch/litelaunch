@@ -224,7 +224,8 @@ impl State {
             Action::SetQuery(q) => After::SetQuery(q.clone()),
             Action::Shell(cmd) => {
                 let cmd = cmd.clone();
-                crate::shell::run(&mut self.engine.shell_history, &cmd, admin);
+                let terminal = self.engine.cfg.shell_terminal.clone();
+                crate::shell::run(&mut self.engine.shell_history, &cmd, admin, &terminal);
                 After::Hide
             }
             Action::Clip(text) => {

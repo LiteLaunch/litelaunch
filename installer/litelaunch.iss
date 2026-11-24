@@ -41,8 +41,8 @@ Name: "en"; MessagesFile: "compiler:Default.isl"
 [CustomMessages]
 ru.Autostart=Запускать при входе в Windows
 en.Autostart=Start with Windows
-ru.DeleteData=Удалить также настройки и данные плагинов (%APPDATA%\LiteLaunch)?
-en.DeleteData=Also delete settings and plugin data (%APPDATA%\LiteLaunch)?
+ru.DeleteData=Удалить также настройки, плагины и их данные (%APPDATA%\LiteLaunch)?%n%nЕсли оставить, при повторной установке LiteLaunch всё вернётся как было.
+en.DeleteData=Also delete settings, plugins and their data (%APPDATA%\LiteLaunch)?%n%nIf you keep them, reinstalling LiteLaunch brings everything back.
 ru.TypeDefault=Обычная установка
 en.TypeDefault=Default installation
 ru.TypeCustom=Выборочная установка
@@ -76,10 +76,11 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 [Files]
 Source: "{#SrcExe}"; DestDir: "{app}"; Flags: ignoreversion; Components: main
 ; Plugins live where the launcher looks for them; their data (tokens, libraries) goes next to them,
-; in %APPDATA%\LiteLaunch\<id>, and is kept unless the user asks to delete it.
-Source: "{#Plugins}\vd\vd.dll"; DestDir: "{userappdata}\{#AppName}\plugins\vd"; Flags: ignoreversion; Components: plugins\vd
-Source: "{#Plugins}\yad\yad.dll"; DestDir: "{userappdata}\{#AppName}\plugins\yad"; Flags: ignoreversion; Components: plugins\yad
-Source: "{#Plugins}\zapret\zapret.dll"; DestDir: "{userappdata}\{#AppName}\plugins\zapret"; Flags: ignoreversion; Components: plugins\zapret
+; in %APPDATA%\LiteLaunch\<id>. Uninstalling keeps them all (with the ones installed from the plugin manager),
+; unless the user answers yes to deleting the data, which removes the whole %APPDATA%\LiteLaunch.
+Source: "{#Plugins}\vd\vd.dll"; DestDir: "{userappdata}\{#AppName}\plugins\vd"; Flags: ignoreversion uninsneveruninstall; Components: plugins\vd
+Source: "{#Plugins}\yad\yad.dll"; DestDir: "{userappdata}\{#AppName}\plugins\yad"; Flags: ignoreversion uninsneveruninstall; Components: plugins\yad
+Source: "{#Plugins}\zapret\zapret.dll"; DestDir: "{userappdata}\{#AppName}\plugins\zapret"; Flags: ignoreversion uninsneveruninstall; Components: plugins\zapret
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExe}"
@@ -103,13 +104,20 @@ begin
   Result := WizardSilent and (ExpandConstant('{param:restart|0}') = '1');
 end;
 
-// Close a running instance (litelaunch --exit) so its exe can be replaced or removed.
+// Close a running instance (litelaunch --exit) and the plugin manager window (the same exe,
+// litelaunch --plugins) so the exe can be replaced or removed.
 procedure ExitRunning(const Exe: String);
 var
   Code, I: Integer;
+  Manager: HWND;
 begin
   if not FileExists(Exe) then Exit;
-  Exec(Exe, '--exit', '', SW_HIDE, ewWaitUntilTerminated, Code);
+  Manager := FindWindowByClassName('LiteLaunchPlugins');
+  if Manager <> 0 then PostMessage(Manager, $0010 {WM_CLOSE}, 0, 0);
+  // Only when it runs: before 0.1.2, `--exit` with no launcher running started one (and the wait
+  // here never ended).
+  if FindWindowByClassName('LiteLaunchWindow') <> 0 then
+    Exec(Exe, '--exit', '', SW_HIDE, ewWaitUntilTerminated, Code);
   // The running instance needs a moment to quit and release the file.
   for I := 1 to 20 do begin
     if RenameFile(Exe, Exe + '.old') then begin
@@ -134,13 +142,26 @@ begin
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+var
+  Data, Plugins, Kept: String;
 begin
+  Data := ExpandConstant('{userappdata}\{#AppName}');
+  Plugins := Data + '\plugins';
+  Kept := Data + '\plugins.keep';
   if CurUninstallStep = usUninstall then begin
     ExitRunning(ExpandConstant('{app}\{#AppExe}'));
     // The tray menu may have set autostart without the installer knowing.
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', '{#AppName}');
+    // Plugins stay with the data. Installers before 0.1.2 logged their DLLs for removal, and the
+    // uninstall log keeps those entries: move the folder out of their way until the answer.
+    RenameFile(Plugins, Kept);
   end;
-  if (CurUninstallStep = usPostUninstall) and not UninstallSilent then
-    if MsgBox(CustomMessage('DeleteData'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES then
-      DelTree(ExpandConstant('{userappdata}\{#AppName}'), True, True, True);
+  if CurUninstallStep = usPostUninstall then begin
+    if (not UninstallSilent) and (MsgBox(CustomMessage('DeleteData'), mbConfirmation, MB_YESNO or MB_DEFBUTTON2) = IDYES) then
+      DelTree(Data, True, True, True)
+    else if DirExists(Kept) then begin
+      DelTree(Plugins, True, True, True);
+      RenameFile(Kept, Plugins);
+    end;
+  end;
 end;

@@ -34,8 +34,12 @@ pub struct Config {
     pub search_icon: String,
     pub kill_keyword: String,
     pub steam_keyword: String,
-    /// Shell: `> command` in PowerShell 7 / Windows Terminal; empty turns it off.
+    /// Shell: `> command` in PowerShell 7; empty turns it off.
     pub shell_keyword: String,
+    /// Window for shell commands: "auto" (lite-term if installed, else Windows Terminal,
+    /// else a plain console), "lite-term", "wt", "console", or a path to a terminal exe
+    /// that takes the command line as its arguments.
+    pub shell_terminal: String,
     /// Clipboard history: `cb words`; empty turns it off (and stops recording).
     pub clip_keyword: String,
     /// pythonw.exe used for the plugins.
@@ -84,6 +88,7 @@ impl Default for Config {
             kill_keyword: "kill".into(),
             steam_keyword: "st".into(),
             shell_keyword: ">".into(),
+            shell_terminal: "auto".into(),
             clip_keyword: "cb".into(),
             python: "pythonw".into(),
             plugins: Vec::new(),

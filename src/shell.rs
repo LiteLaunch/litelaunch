@@ -1,4 +1,5 @@
-//! Shell: `> command` runs it in PowerShell 7 inside Windows Terminal, the window stays open.
+//! Shell: `> command` runs it in PowerShell 7 inside lite-term or Windows Terminal (config
+//! `shell_terminal`), the window stays open.
 //! Past commands are kept in %APPDATA%\LiteLaunch\shell_history.json, newest first.
 
 use crate::config::dir;
@@ -60,7 +61,7 @@ pub fn strip<'a>(keyword: &str, query: &'a str) -> Option<&'a str> {
 pub fn search(history: &History, cmd: &str) -> Vec<Item> {
     let mut items = Vec::new();
     if !cmd.is_empty() {
-        items.push(item(cmd, "PowerShell 7 · Windows Terminal · Ctrl+Shift+Enter — от администратора", 10_000));
+        items.push(item(cmd, "PowerShell 7 · Ctrl+Shift+Enter — от администратора", 10_000));
     }
     let mut past: Vec<Item> = history
         .0
@@ -84,9 +85,9 @@ fn item(cmd: &str, sub: &str, score: i64) -> Item {
     it
 }
 
-/// Opens a terminal tab running `cmd`. -EncodedCommand sidesteps quoting, and Windows Terminal's
+/// Opens a terminal running `cmd`. -EncodedCommand sidesteps quoting, and Windows Terminal's
 /// own `;` separator, whatever the command contains.
-pub fn run(history: &mut History, cmd: &str, admin: bool) {
+pub fn run(history: &mut History, cmd: &str, admin: bool, terminal: &str) {
     history.push(cmd);
     let utf16: Vec<u8> = cmd.encode_utf16().flat_map(u16::to_le_bytes).collect();
     let ps = format!("-NoLogo -NoExit -EncodedCommand {}", base64(&utf16));
@@ -96,10 +97,31 @@ pub fn run(history: &mut History, cmd: &str, admin: bool) {
         ShellExecuteW(None, verb, &HSTRING::from(file), &HSTRING::from(params), &HSTRING::from(home.as_str()), SW_SHOWNORMAL).0 as usize > 32
     };
     let shell = if exists_on_path("pwsh.exe") { "pwsh.exe" } else { "powershell.exe" };
-    if exists_on_path("wt.exe") && launch("wt.exe", &format!("-d \"{home}\" {shell} {ps}")) {
+    let terminal = terminal.trim();
+    let lite = || lite_term().filter(|_| matches!(terminal.to_ascii_lowercase().as_str(), "" | "auto" | "lite-term"));
+    let custom = (!matches!(terminal.to_ascii_lowercase().as_str(), "" | "auto" | "lite-term" | "wt" | "console"))
+        .then(|| PathBuf::from(terminal))
+        .filter(|p| p.is_file());
+    if let Some(exe) = custom.or_else(lite)
+        && launch(&exe.to_string_lossy(), &format!("{shell} {ps}"))
+    {
+        return;
+    }
+    let wt_ok = matches!(terminal.to_ascii_lowercase().as_str(), "" | "auto" | "wt");
+    if wt_ok && exists_on_path("wt.exe") && launch("wt.exe", &format!("-d \"{home}\" {shell} {ps}")) {
         return;
     }
     let _ = launch(shell, &ps);
+}
+
+/// lite-term: its per-user install folder, or anywhere on PATH.
+fn lite_term() -> Option<PathBuf> {
+    let installed = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Programs").join("lite-term").join("lite-term.exe");
+    if installed.is_file() {
+        return Some(installed);
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path).map(|d| d.join("lite-term.exe")).find(|p| p.is_file())
 }
 
 fn exists_on_path(exe: &str) -> bool {
