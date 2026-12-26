@@ -15,6 +15,7 @@ try {
         if (-not (Test-Path $manifest)) { continue }
         $m = Get-Content $manifest -Raw -Encoding UTF8 | ConvertFrom-Json
         $id = $m.id
+        if ($id -eq "steam" -and -not $Local) { continue } # Bundled with LiteLaunch.
         $version = (Select-String (Join-Path $dir.FullName 'Cargo.toml') -Pattern '^version\s*=\s*"(.+)"').Matches[0].Groups[1].Value
         $dll = Resolve-Path "target\plugins\out\$id\$id.dll"
         $repo = "https://github.com/LiteLaunch/litelaunch-$id"

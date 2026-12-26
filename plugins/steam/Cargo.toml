@@ -1,0 +1,20 @@
+[package]
+name = "steam"
+version = "1.0.1"
+edition = "2024"
+license = "MIT"
+
+[lib]
+path = "steam.rs"
+crate-type = ["cdylib"]
+
+[dependencies]
+litelaunch-plugin = { path = "../../sdk" }
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+windows = { version = "0.62.2", features = ["Win32_System_Registry"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+strip = true

@@ -46,11 +46,15 @@ pub(super) unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM,
     let shift = unsafe { GetKeyState(VK_SHIFT.0 as i32) } < 0;
     match msg {
         WM_KEYDOWN => match VIRTUAL_KEY(wp.0 as u16) {
+            VK_F1 if !ctrl && !shift => return {
+                if lp.0 & (1<<30)==0 {preview::toggle(parent);}
+                LRESULT(0)
+            },
             VK_DOWN if ctrl => return { shift_pin(parent, 1); LRESULT(0) },
             VK_UP if ctrl => return { shift_pin(parent, -1); LRESULT(0) },
             VK_DOWN => return { move_selection(parent, 1); LRESULT(0) },
             VK_UP => return { move_selection(parent, -1); LRESULT(0) },
-            VIRTUAL_KEY(0x50) if ctrl => return { toggle_pin(parent); LRESULT(0) }, // Ctrl+P
+            VIRTUAL_KEY(0x50) if ctrl => return { toggle_pin(parent, shift); LRESULT(0) }, // Ctrl+P
             VK_NEXT => return { move_selection(parent, 5); LRESULT(0) },
             VK_PRIOR => return { move_selection(parent, -5); LRESULT(0) },
             VK_RETURN => return { activate(parent, None, ctrl && shift); LRESULT(0) },
@@ -65,7 +69,7 @@ pub(super) unsafe extern "system" fn edit_proc(hwnd: HWND, msg: u32, wp: WPARAM,
                 // Tab completes a keyword hint or the selected title.
                 let q = with(|s| {
                     s.items.get(s.sel).map(|it| match &it.action {
-                        Action::SetQuery(q) => q.clone(),
+                        Action::SetQuery(q) | Action::Complete(q) => q.clone(),
                         _ => it.title.clone(),
                     })
                 })
@@ -161,11 +165,20 @@ pub(super) fn parse_hotkey(s: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
     let mut mods = MOD_NOREPEAT;
     let mut vk = None;
     for part in s.split('+').map(|p| p.trim().to_lowercase()) {
+        let modifier = match part.as_str() {
+            "alt" => Some(MOD_ALT),
+            "ctrl" | "control" => Some(MOD_CONTROL),
+            "shift" => Some(MOD_SHIFT),
+            "win" => Some(MOD_WIN),
+            _ => None,
+        };
+        if let Some(flag) = modifier {
+            if mods.0 & flag.0 != 0 {return None;}
+            mods |= flag;
+            continue;
+        }
+        if vk.is_some() {return None;}
         match part.as_str() {
-            "alt" => mods |= MOD_ALT,
-            "ctrl" | "control" => mods |= MOD_CONTROL,
-            "shift" => mods |= MOD_SHIFT,
-            "win" => mods |= MOD_WIN,
             "space" => vk = Some(VK_SPACE.0 as u32),
             "tab" => vk = Some(VK_TAB.0 as u32),
             "enter" => vk = Some(VK_RETURN.0 as u32),

@@ -3,10 +3,56 @@
 4 ICON "assets/tray.ico"
 1 24 "app.manifest"
 
+#pragma code_page(65001)
+#include <windows.h>
+101 DIALOGEX 0, 0, 580, 346
+STYLE DS_SETFONT | DS_CENTER | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_THICKFRAME | WS_CLIPCHILDREN
+EXSTYLE WS_EX_COMPOSITED
+CAPTION "Настройки LiteLaunch"
+FONT 10, "Segoe UI"
+BEGIN
+    CONTROL "Свернуть меню", 210, "Button", BS_OWNERDRAW | WS_TABSTOP,0,0,24,24
+    CONTROL "Основные", 200, "Button", BS_OWNERDRAW | WS_TABSTOP, 0,0,100,22
+    CONTROL "Внешний вид", 201, "Button", BS_OWNERDRAW | WS_TABSTOP, 0,0,100,22
+    CONTROL "Поиск", 202, "Button", BS_OWNERDRAW | WS_TABSTOP, 0,0,100,22
+    CONTROL "Плагины", 203, "Button", BS_OWNERDRAW | WS_TABSTOP, 0,0,100,22
+    CONTROL "Горячие клавиши", 204, "Button", BS_OWNERDRAW | WS_TABSTOP,0,0,100,22
+    CONTROL "О программе", 205, "Button", BS_OWNERDRAW | WS_TABSTOP,0,0,100,22
+    CONTROL "Проверить обновления", 140, "Button", BS_OWNERDRAW | WS_TABSTOP,0,0,110,22
+    CONTROL "Открыть папку", 141, "Button", BS_OWNERDRAW | WS_TABSTOP,0,0,110,22
+    CONTROL "Очистить кэш", 142, "Button", BS_OWNERDRAW | WS_TABSTOP,0,0,110,22
+    CONTROL "Очистить журналы", 143, "Button", BS_OWNERDRAW | WS_TABSTOP,0,0,110,22
+    CONTROL "GitHub", 144, "Button", BS_OWNERDRAW | WS_TABSTOP,0,0,110,22
+    CONTROL "Релизы", 145, "Button", BS_OWNERDRAW | WS_TABSTOP,0,0,110,22
+    CONTROL "Обновить размеры", 146, "Button", BS_OWNERDRAW | WS_TABSTOP,0,0,110,22
+    CONTROL "", 130, "Edit", WS_TABSTOP | ES_AUTOHSCROLL,0,0,130,16
+    CONTROL "", 131, "Edit", WS_TABSTOP | ES_MULTILINE | ES_WANTRETURN | ES_AUTOVSCROLL | WS_VSCROLL,0,0,220,70
+    LTEXT "Тема", 301, 0,0,100,12
+    COMBOBOX 101, 0,0,110,110, CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP
+    LTEXT "Монитор", 302, 0,0,100,12
+    COMBOBOX 102, 0,0,110,110, CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP
+    LTEXT "Положение", 303, 0,0,100,12
+    COMBOBOX 103, 0,0,110,110, CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP
+    LTEXT "При пустом вводе", 304, 0,0,100,12
+    COMBOBOX 104, 0,0,110,110, CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP
+    LTEXT "Точность поиска", 305, 0,0,100,12
+    COMBOBOX 105, 0,0,110,110, CBS_DROPDOWNLIST | CBS_OWNERDRAWFIXED | CBS_HASSTRINGS | WS_VSCROLL | WS_TABSTOP
+    LTEXT "Ширина окна",310,0,0,100,12
+    CONTROL "", 110, "Edit", WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,0,0,50,16
+    LTEXT "Строк выдачи",311,0,0,100,12
+    CONTROL "", 111, "Edit", WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,0,0,50,16
+    CONTROL "Выделять прошлый запрос", 120, "Button", BS_OWNERDRAW | WS_TABSTOP,0,0,100,22
+    CONTROL "Английская раскладка", 121, "Button", BS_OWNERDRAW | WS_TABSTOP,0,0,100,22
+    CONTROL "Запускать при входе в Windows", 122, "Button", BS_OWNERDRAW | WS_TABSTOP,0,0,100,22
+    CONTROL "Игнорировать горячую клавишу в полноэкранном режиме", 123, "Button", BS_OWNERDRAW | WS_TABSTOP,0,0,100,22
+    CONTROL "Сохранить", IDOK, "Button", BS_OWNERDRAW | WS_TABSTOP,0,0,70,22
+    CONTROL "Отмена", IDCANCEL, "Button", BS_OWNERDRAW | WS_TABSTOP,0,0,70,22
+END
+
 // The name Windows shows on notifications from the tray icon.
 1 VERSIONINFO
-FILEVERSION 0,1,2,0
-PRODUCTVERSION 0,1,2,0
+FILEVERSION 0,2,0,0
+PRODUCTVERSION 0,2,0,0
 BEGIN
   BLOCK "StringFileInfo"
   BEGIN
@@ -14,8 +60,8 @@ BEGIN
     BEGIN
       VALUE "FileDescription", "LiteLaunch"
       VALUE "ProductName", "LiteLaunch"
-      VALUE "FileVersion", "0.1.2"
-      VALUE "ProductVersion", "0.1.2"
+      VALUE "FileVersion", "0.2.0"
+      VALUE "ProductVersion", "0.2.0"
       VALUE "OriginalFilename", "litelaunch.exe"
     END
   END

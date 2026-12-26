@@ -75,6 +75,9 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "{#SrcExe}"; DestDir: "{app}"; Flags: ignoreversion; Components: main
+Source: "..\target\release\optional\steam.dll"; DestDir: "{app}\optional"; Flags: ignoreversion; Components: main
+Source: "..\target\release\optional\steam.png"; DestDir: "{app}\optional"; Flags: ignoreversion; Components: main
+Source: "..\target\release\optional\steam.json"; DestDir: "{app}\optional"; Flags: ignoreversion; Components: main
 ; Plugins live where the launcher looks for them; their data (tokens, libraries) goes next to them,
 ; in %APPDATA%\LiteLaunch\<id>. Uninstalling keeps them all (with the ones installed from the plugin manager),
 ; unless the user answers yes to deleting the data, which removes the whole %APPDATA%\LiteLaunch.

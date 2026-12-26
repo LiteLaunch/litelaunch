@@ -1,0 +1,10 @@
+{
+  "id": "steam",
+  "name": "Steam",
+  "keyword": "st",
+  "description": "Поиск установленных игр Steam",
+  "details": "Введите st и пробел для списка игр из всех библиотек Steam. Enter запускает игру.",
+  "requires": [
+    "Steam"
+  ]
+}

@@ -3,10 +3,12 @@ $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot -Parent
 Push-Location $root
 try {
-    cargo build --release --target-dir target
+    cargo build --release --locked --target-dir target
     if ($LASTEXITCODE) { throw 'cargo build failed' }
     # The plugin DLLs the installer offers as components.
     & "$root\scripts\build-plugins.ps1" | Out-Null
+    python scripts/package-steam.py target/release
+    if ($LASTEXITCODE) { throw 'Steam packaging failed' }
     $version = (Select-String -Path Cargo.toml -Pattern '^version\s*=\s*"(.+)"').Matches[0].Groups[1].Value
     $iscc = @(
         (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source,

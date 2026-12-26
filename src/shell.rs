@@ -114,8 +114,15 @@ pub fn run(history: &mut History, cmd: &str, admin: bool, terminal: &str) {
     let _ = launch(shell, &ps);
 }
 
-/// lite-term: its per-user install folder, or anywhere on PATH.
+/// lite-term: next to the launcher, in a sibling lite-term folder (C:\Progs\LiteLaunch ->
+/// C:\Progs\lite-term), its per-user install folder, or anywhere on PATH.
 fn lite_term() -> Option<PathBuf> {
+    if let Some(here) = std::env::current_exe().ok().and_then(|e| e.parent().map(PathBuf::from)) {
+        let near = [here.join("lite-term.exe"), here.with_file_name("lite-term").join("lite-term.exe")];
+        if let Some(p) = near.into_iter().find(|p| p.is_file()) {
+            return Some(p);
+        }
+    }
     let installed = PathBuf::from(std::env::var_os("LOCALAPPDATA")?).join("Programs").join("lite-term").join("lite-term.exe");
     if installed.is_file() {
         return Some(installed);

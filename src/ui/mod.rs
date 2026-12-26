@@ -29,15 +29,46 @@ use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, PCWSTR, Result, w};
 
+fn foreground_fullscreen(hwnd: HWND) -> bool {
+    unsafe {
+        let active = GetForegroundWindow();
+        if active.0.is_null() || active == hwnd || active == GetDesktopWindow() || active == GetShellWindow() {
+            return false;
+        }
+        let mut class = [0u16; 64];
+        let len = GetClassNameW(active, &mut class) as usize;
+        if matches!(String::from_utf16_lossy(&class[..len]).as_str(),
+            "WorkerW" | "Progman" | "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") {
+            return false;
+        }
+        let mut bounds = RECT::default();
+        let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+        let monitor = MonitorFromWindow(active, MONITOR_DEFAULTTONEAREST);
+        if GetWindowRect(active, &mut bounds).is_err() || !GetMonitorInfoW(monitor, &mut info).as_bool() {
+            return false;
+        }
+        let screen = info.rcMonitor;
+        bounds.left == screen.left && bounds.top == screen.top
+            && bounds.right == screen.right && bounds.bottom == screen.bottom
+    }
+}
+
+mod about;
+mod hotkeys;
 mod input;
+mod center_gdi;
+mod web_options;
 mod manager;
+mod settings;
+pub use settings::run_settings;
+mod preview;
+mod dialog_jump;
 mod paint;
 mod theme;
 mod tray;
 mod worker;
 
 use input::*;
-pub use manager::run_manager;
 use paint::*;
 use theme::*;
 use tray::*;
@@ -57,9 +88,13 @@ static PREV_FG: AtomicIsize = AtomicIsize::new(0);
 const WM_APP_PY: u32 = WM_APP + 1;
 const WM_APP_TRAY: u32 = WM_APP + 2;
 const WM_APP_APPS: u32 = WM_APP + 3;
+const WM_RESTART: u32 = WM_APP + 4;
+const WM_HAS_HOTKEY: u32 = WM_APP + 5;
 const HOTKEY_ID: i32 = 1;
 const ID_EDIT: i32 = 100;
 struct State {
+    preview: Option<preview::Panel>,
+    shortcuts: Vec<hotkeys::Active>,
     hwnd: HWND,
     edit: HWND,
     engine: Engine,
@@ -114,10 +149,15 @@ fn wide(s: &str) -> Vec<u16> {
 
 /// Things to do after the state borrow is released.
 enum After {
+    Browser(String, String, bool),
+    Open(String),
+    System(crate::system_actions::Operation),
     None,
     Hide,
     SetQuery(String),
     Requery,
+    /// Requery and select the row with this pin key (see Item::pin_key).
+    RequeryKeeping(String),
 }
 
 impl State {
@@ -159,6 +199,14 @@ impl State {
         let out = self.engine.search(&text);
         self.items = out.items;
         match out.slow {
+            Some(Slow::Bookmarks(text)) => {
+                self.items.push(Item::new("Поиск закладок…", "В браузерах", None, 0, Action::Nothing));
+                let _ = self.jobs.send(Job { seq, kind: JobKind::Bookmarks(text) });
+            }
+            Some(Slow::Everything(text)) => {
+                self.items.push(Item::new("Поиск файлов…","Everything",None,0,Action::Nothing));
+                let _=self.jobs.send(Job{seq,kind:JobKind::Everything(text)});
+            }
             Some(Slow::Py(plugin, q)) => {
                 if let Some((config, settings)) = self.plugin(plugin) {
                     let icon = std::path::Path::new(&config.dir).join(&config.icon);
@@ -184,15 +232,17 @@ impl State {
     }
 
     fn take_py_reply(&mut self, seq: u64) {
-        let Some((g, name, reply)) = self.py_reply.lock().unwrap().take() else { return };
-        if g != seq || g != self.seq.load(Ordering::SeqCst) {
-            return;
-        }
+        // A queued notification for an older search must not consume a newer reply.
+        if seq != self.seq.load(Ordering::SeqCst) {return;}
+        let Some((_, name, reply)) = self.py_reply.lock().unwrap().take_if(|r|r.0==seq) else {return};
         self.slow_native = None;
         self.items = match reply {
             Ok(items) => items,
             Err(e) => vec![Item::new(format!("{name}: ошибка"), e, None, 0, Action::Nothing)],
         };
+        // The slow answer replaces the list, pins included: put them back.
+        let query = self.query.clone();
+        self.engine.pin_results(&query, &mut self.items);
         self.sel = 0;
         self.top = 0;
     }
@@ -207,8 +257,13 @@ impl State {
         match &item.action {
             Action::Launch(target) => {
                 let target = target.clone();
-                shell_open(&target, if admin { w!("runas") } else { w!("open") });
+                if !try_shell_open(&target, if admin { w!("runas") } else { w!("open") }) {
+                    return After::None;
+                }
                 self.engine.usage.bump(&target);
+                if self.engine.cfg.home_mode == "recent" && target.starts_with("shell:AppsFolder") {
+                    self.engine.recent.record(&target);
+                }
                 After::Hide
             }
             Action::Copy(text) => {
@@ -221,7 +276,10 @@ impl State {
                 std::thread::sleep(Duration::from_millis(150));
                 After::Requery
             }
-            Action::SetQuery(q) => After::SetQuery(q.clone()),
+            Action::SetQuery(q) | Action::Complete(q) => After::SetQuery(q.clone()),
+            Action::Browser(text, native) => After::Browser(self.engine.cfg.web_browser.clone(), text.clone(), *native),
+            Action::Open(target) => After::Open(target.clone()),
+            Action::System(op) => After::System(*op),
             Action::Shell(cmd) => {
                 let cmd = cmd.clone();
                 let terminal = self.engine.cfg.shell_terminal.clone();
@@ -259,6 +317,7 @@ impl State {
                 let (plugin, op) = (*plugin, op.clone());
                 if *hide_first {
                     // A dialog the plugin opens would come up under the launcher window.
+                    self.preview=None;
                     hide(self.hwnd);
                 }
                 match self.engine.run_native(plugin, op) {
@@ -279,6 +338,10 @@ impl State {
             Action::Reveal(file) => {
                 use std::os::windows::process::CommandExt;
                 let _ = std::process::Command::new("explorer.exe").raw_arg(format!("/select,\"{file}\"")).spawn();
+                After::Hide
+            }
+            Action::OpenSettings => {
+                open_settings(self.hwnd);
                 After::Hide
             }
             Action::OpenManager => {
@@ -307,13 +370,19 @@ impl State {
                 self.engine.hidden.add(&target);
                 After::Requery
             }
+            Action::TogglePluginPin { scope, row } => {
+                let (scope, row) = (scope.clone(), row.clone());
+                let key = row.key.clone();
+                self.engine.plugin_pins.toggle(&scope, row);
+                After::RequeryKeeping(key)
+            }
             Action::Nothing => After::None,
         }
     }
 
     /// Right arrow: replaces the results with the selected one's actions. False if it has none.
     fn open_menu(&mut self) -> bool {
-        let Some(actions) = self.items.get(self.sel).map(|it| self.engine.actions(it)).filter(|a| !a.is_empty()) else { return false };
+        let Some(actions) = self.items.get(self.sel).map(|it| self.engine.actions(&self.query, it)).filter(|a| !a.is_empty()) else { return false };
         let results = std::mem::replace(&mut self.items, actions);
         self.menu = Some((results, self.sel, self.top));
         self.sel = 0;
@@ -354,13 +423,17 @@ impl State {
 
 
 fn shell_open(target: &str, verb: PCWSTR) {
+    try_shell_open(target, verb);
+}
+
+fn try_shell_open(target: &str, verb: PCWSTR) -> bool {
     // "cmd.exe /c ..." style targets carry their own arguments.
     let (file, params) = match target.split_once(".exe ") {
         Some((f, p)) if !target.starts_with("shell:") => (format!("{f}.exe"), p.to_string()),
         _ => (target.to_string(), String::new()),
     };
     unsafe {
-        ShellExecuteW(None, verb, &HSTRING::from(file), &HSTRING::from(params), PCWSTR::null(), SW_SHOWNORMAL);
+        ShellExecuteW(None, verb, &HSTRING::from(file), &HSTRING::from(params), PCWSTR::null(), SW_SHOWNORMAL).0 as isize > 32
     }
 }
 
@@ -393,8 +466,16 @@ fn announce_update(hwnd: HWND, r: &crate::update::Release) {
     notify(hwnd, &format!("Вышла LiteLaunch {}", r.version), "Наберите в LiteLaunch «обновить» или выберите «Обновить» в меню значка в трее.");
 }
 
+fn open_settings(hwnd: HWND) {
+    if settings::activate(0) { return; }
+    if std::env::current_exe().and_then(|exe| std::process::Command::new(exe).arg("--settings").spawn()).is_err() {
+        unsafe { MessageBoxW(Some(hwnd), w!("Не удалось открыть настройки."), w!("LiteLaunch"), MB_ICONERROR); }
+    }
+}
+
 /// The plugin manager, in a process of its own.
 fn open_manager() {
+    if settings::activate(3) { return; }
     // The manager may take the foreground from us.
     unsafe {
         let _ = AllowSetForegroundWindow(ASFW_ANY);
@@ -499,6 +580,11 @@ fn set_query(hwnd: HWND, q: &str) {
 }
 
 fn hide(hwnd: HWND) {
+    with(|s| {
+        if s.preview.take().is_some() {
+            s.top=s.top.min(s.items.len().saturating_sub(s.visible_rows()));
+        }
+    });
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
@@ -513,16 +599,21 @@ fn show(hwnd: HWND, query: Option<&str>) {
     if stale == Some(true) {
         rescan_apps(hwnd);
     }
-    unsafe {
+    let wa = unsafe {
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
-        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let mon = with(|s| match s.engine.cfg.monitor.as_str() {
+            "primary" => MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY),
+            "active" => MonitorFromWindow(GetForegroundWindow(), MONITOR_DEFAULTTOPRIMARY),
+            _ => MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST),
+        }).unwrap_or_default();
         let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
         let _ = GetMonitorInfoW(mon, &mut mi);
         let wa = mi.rcWork;
         // Move first so WM_DPICHANGED fires for the target monitor before sizing.
         let _ = SetWindowPos(hwnd, None, wa.left + 1, wa.top + 1, 0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
-    }
+        wa
+    };
     match query {
         Some(q) => set_query(hwnd, q),
         None => {
@@ -539,11 +630,15 @@ fn show(hwnd: HWND, query: Option<&str>) {
     unsafe {
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
-        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut mi);
-        let wa = mi.rcWork;
-        let x = wa.left + (wa.right - wa.left - w) / 2;
-        let y = wa.top + (wa.bottom - wa.top) / 4;
+        let x = wa.left + (wa.right - wa.left - w).max(0) / 2;
+        let y = with(|s| {
+            let room = (wa.bottom - wa.top - s.height()).max(0);
+            wa.top + match s.engine.cfg.position.as_str() {
+                "center" => room / 2,
+                "top" => s.px(24.0).min(room),
+                _ => ((wa.bottom - wa.top) / 4).min(room),
+            }
+        }).unwrap_or(wa.top);
         with(|s| {
             s.mouse_anchor = Some(pt);
             SESSION_LAYOUT.store(0, Ordering::Relaxed);
@@ -586,6 +681,39 @@ fn run_after(hwnd: HWND, after: After) {
     match after {
         After::None => {}
         After::Hide => hide(hwnd),
+        After::Browser(browser, text, native) => {
+            if std::thread::Builder::new().spawn(move || {
+                if let Err(e) = crate::browser_search::launch(browser, text, native) {
+                    unsafe { MessageBoxW(None, &HSTRING::from(e), w!("Поиск в интернете"), MB_ICONERROR); }
+                }
+            }).is_ok() { hide(hwnd); }
+        }
+        After::Open(target) => {
+            // Shell extensions and disconnected shares can block. No command line or elevation.
+            let started = std::thread::Builder::new().spawn(move || unsafe {
+                let initialized = CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_ok();
+                let result = ShellExecuteW(None, w!("open"), &HSTRING::from(target),
+                    PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL);
+                if initialized { CoUninitialize(); }
+                if result.0 as isize <= 32 {
+                    MessageBoxW(None, w!("Не удалось открыть адрес или путь."), w!("LiteLaunch"), MB_ICONERROR);
+                }
+            });
+            if started.is_ok() { hide(hwnd); }
+        }
+        After::System(op) => {
+            let question = HSTRING::from(format!("{}?\nСохраните открытые документы перед продолжением.", op.title()));
+            let outcome = op.confirmed(|| unsafe {
+                MessageBoxW(Some(hwnd), &question, w!("LiteLaunch"), MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) == IDYES
+            }, crate::system_actions::execute);
+            match outcome {
+                Some(true) => hide(hwnd),
+                Some(false) => unsafe {
+                    MessageBoxW(Some(hwnd), w!("Не удалось выполнить системное действие."), w!("LiteLaunch"), MB_ICONERROR);
+                },
+                None => {}
+            }
+        }
         After::SetQuery(q) => set_query(hwnd, &q),
         After::Requery => {
             let sel = with(|s| s.sel).unwrap_or(0);
@@ -595,6 +723,7 @@ fn run_after(hwnd: HWND, after: After) {
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
         }
+        After::RequeryKeeping(key) => requery_keeping(hwnd, &key),
     }
 }
 
@@ -628,40 +757,56 @@ fn toggle_menu(hwnd: HWND, open: bool) -> bool {
     done
 }
 
-/// Ctrl+P: pins the selected app/game to the current query, or unpins it.
-fn toggle_pin(hwnd: HWND) {
-    let Some(target) = with(|s| {
-        let target = s.items.get(s.sel)?.target()?.to_string();
+/// Ctrl+P: under a plugin's keyword pins the selected row inside that plugin; elsewhere pins the
+/// selected app/game to the current query. Again to unpin.
+fn toggle_pin(hwnd: HWND, global: bool) {
+    let Some(key) = with(|s| {
+        if s.menu.is_some() {
+            return None;
+        }
+        let item = s.items.get(s.sel)?;
         let query = s.query.clone();
-        s.engine.pins.toggle(&query, &target);
-        Some(target)
-    })
-    .flatten() else {
-        return;
-    };
-    requery_keeping(hwnd, &target);
-}
-
-/// Ctrl+Up/Down: moves the selected pinned result within the query's pins.
-fn shift_pin(hwnd: HWND, delta: isize) {
-    let Some(target) = with(|s| {
-        let item = s.items.get(s.sel).filter(|it| it.pinned)?;
+        if s.engine.pin_scope(&query).is_some() {
+            if global { return None; }
+            return s.engine.toggle_plugin_pin(&query, item);
+        }
         let target = item.target()?.to_string();
-        let query = s.query.clone();
-        s.engine.pins.shift(&query, &target, delta);
-        Some(target)
+        s.engine.pins.toggle(if global { "" } else { &query }, &target);
+        item.pin_key()
     })
     .flatten() else {
         return;
     };
-    requery_keeping(hwnd, &target);
+    requery_keeping(hwnd, &key);
 }
 
-/// Re-runs the query and keeps the selection on `target` wherever it ended up.
-fn requery_keeping(hwnd: HWND, target: &str) {
+/// Ctrl+Up/Down: moves the selected pinned result within the query's (or the plugin's) pins.
+fn shift_pin(hwnd: HWND, delta: isize) {
+    let Some(key) = with(|s| {
+        if s.query.trim().is_empty() && s.engine.cfg.home_mode != "pinned" { return None; }
+        let item = s.items.get(s.sel).filter(|it| it.pinned)?;
+        let key = item.pin_key()?;
+        let query = s.query.clone();
+        if let Some((scope, _)) = s.engine.pin_scope(&query) {
+            s.engine.plugin_pins.shift(&scope, &key, delta);
+        } else {
+            let target = item.target()?.to_string();
+            s.engine.pins.shift(&query, &target, delta);
+        }
+        Some(key)
+    })
+    .flatten() else {
+        return;
+    };
+    requery_keeping(hwnd, &key);
+}
+
+/// Re-runs the query and keeps the selection on the row with `key` (Item::pin_key) wherever it
+/// ended up.
+fn requery_keeping(hwnd: HWND, key: &str) {
     requery(hwnd);
     with(|s| {
-        if let Some(i) = s.items.iter().position(|it| it.target() == Some(target)) {
+        if let Some(i) = s.items.iter().position(|it| it.pin_key().as_deref() == Some(key)) {
             s.select(i);
         }
     });
@@ -696,9 +841,29 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             LRESULT(0)
         }
+        WM_HAS_HOTKEY => {
+            let found=with(|s| s.shortcuts.iter().any(|key| key.chord.0.0 as usize==wp.0 && key.chord.1 as isize==lp.0));
+            LRESULT(if found==Some(true) {1} else {2})
+        }
         WM_HOTKEY => {
+            let Some(index)=wp.0.checked_sub(HOTKEY_ID as usize) else {return LRESULT(0)};
+            let Some(query)=with(|s|s.shortcuts.get(index).map(|key|key.query.clone())).flatten() else {return LRESULT(0)};
+            if query.as_deref()==Some("@dialog-jump") {
+                dialog_jump::jump(hwnd);
+                return LRESULT(0);
+            }
             let visible = unsafe { IsWindowVisible(hwnd).as_bool() && GetForegroundWindow() == hwnd };
-            if visible { hide(hwnd) } else { show(hwnd, None) }
+            if visible && query.is_none() {
+                hide(hwnd);
+            } else if visible || !with(|s| s.engine.cfg.ignore_hotkeys_fullscreen).unwrap_or(false)
+                || !foreground_fullscreen(hwnd)
+            {
+                show(hwnd, query.as_deref());
+                if let Some(q)=query && let Some(edit)=with(|s|s.edit) {
+                    let end=q.encode_utf16().count();
+                    unsafe {SendMessageW(edit,EM_SETSEL,Some(WPARAM(end)),Some(LPARAM(end as isize)));}
+                }
+            }
             LRESULT(0)
         }
         WM_CLIPBOARDUPDATE => {
@@ -712,6 +877,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             if (wp.0 & 0xFFFF) as u32 == WA_INACTIVE && !SHOWING.load(Ordering::Relaxed) {
                 hide(hwnd);
             }
+            LRESULT(0)
+        }
+        WM_RESTART => {
+            restart(hwnd);
+            LRESULT(0)
+        }
+        preview::DONE => {
+            unsafe { let _ = InvalidateRect(Some(hwnd),None,false); }
             LRESULT(0)
         }
         WM_APP_PY => {
@@ -746,8 +919,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             LRESULT(0)
         }
         WM_COPYDATA => {
+            if lp.0==0 {return LRESULT(0);}
             let cds = unsafe { &*(lp.0 as *const COPYDATASTRUCT) };
-            let text = unsafe { std::slice::from_raw_parts(cds.lpData as *const u16, cds.cbData as usize / 2) };
+            if let Some(accepted)=unsafe{crate::everything::receive(cds)} {return LRESULT(accepted as isize);}
+            if !matches!(cds.dwData,CMD_EXIT|CMD_SHOW|CMD_NOTIFY) {return LRESULT(0);}
+            let text = if cds.cbData==0 {&[][..]} else if cds.lpData.is_null() || cds.cbData%2!=0 {return LRESULT(0);}
+                else {unsafe { std::slice::from_raw_parts(cds.lpData as *const u16, cds.cbData as usize / 2) }};
             let text = String::from_utf16_lossy(text);
             match cds.dwData {
                 CMD_EXIT => unsafe {
@@ -844,7 +1021,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
         WM_DESTROY => {
             unsafe {
                 let _ = Shell_NotifyIconW(NIM_DELETE, &tray_data(hwnd));
-                let _ = UnregisterHotKey(Some(hwnd), HOTKEY_ID);
+                for i in 0..with(|s|s.shortcuts.len()).unwrap_or_default() {
+                    let _=UnregisterHotKey(Some(hwnd),HOTKEY_ID+i as i32);
+                }
                 let _ = RemoveClipboardFormatListener(hwnd);
                 PostQuitMessage(0);
             }
@@ -876,6 +1055,10 @@ pub fn run(show_now: bool) -> Result<()> {
 
         let first_run = !config::path().exists();
         let cfg = config::load();
+        if cfg.read_only {
+            MessageBoxW(None, w!("Не удалось прочитать config.json. Сохранение отключено. Проверьте файл и перезапустите LiteLaunch."),
+                w!("LiteLaunch"), MB_ICONWARNING);
+        }
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
             CLASS,
@@ -919,11 +1102,12 @@ pub fn run(show_now: bool) -> Result<()> {
         let py_reply = Arc::new(Mutex::new(None));
         let jobs = spawn_py_worker(hwnd, seq.clone(), py_child.clone(), py_reply.clone());
         crate::python::init(&cfg.python);
-        let (natives, plugin_errors) = crate::plugins::load_all();
+        let (natives, plugin_errors) = crate::plugins::load_all(&cfg.disabled_plugins);
         let natives: Vec<Arc<crate::plugins::Native>> = natives.into_iter().map(Arc::new).collect();
-        let hotkey = parse_hotkey(&cfg.hotkey);
         let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
         let state = State {
+            preview: None,
+            shortcuts: Vec::new(),
             hwnd,
             edit,
             engine: Engine::new(cfg.clone(), apps_list, natives),
@@ -959,20 +1143,11 @@ pub fn run(show_now: bool) -> Result<()> {
             notify(hwnd, "LiteLaunch: плагины не загрузились", &plugin_errors.join("\n"));
         }
 
-        // After a restart the old instance may still hold the hotkey for a moment.
-        let mut registered = false;
-        if let Some((mods, vk)) = hotkey {
-            for _ in 0..20 {
-                if RegisterHotKey(Some(hwnd), HOTKEY_ID, mods, vk).is_ok() {
-                    registered = true;
-                    break;
-                }
-                std::thread::sleep(Duration::from_millis(100));
-            }
-        }
-        let previous = crate::update::previous_run();
-        if !registered {
-            notify(hwnd, "LiteLaunch", &format!("Не удалось занять {}: она уже используется (Flow Launcher?). Поменяйте hotkey в config.json.", cfg.hotkey));
+        let (shortcuts, errors)=hotkeys::register(hwnd,&cfg);
+        with(|s|s.shortcuts=shortcuts);
+        let previous=crate::update::previous_run();
+        if !errors.is_empty() {
+            notify(hwnd,"LiteLaunch · Горячие клавиши",&errors.join("\n"));
         } else if first_run {
             notify(
                 hwnd,

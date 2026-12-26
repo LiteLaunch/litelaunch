@@ -84,10 +84,15 @@ fn latest() -> Result<Release, String> {
     })
 }
 
+/// Read-only check for the settings process. Leave tray notifications to the launcher.
+pub fn query_newer() -> Result<Option<Release>, String> {
+    let r = latest()?;
+    Ok(crate::catalog::newer(&r.version, CURRENT).then_some(r))
+}
+
 /// Asks GitHub now. Ok(Some) when a newer version is out (also kept in AVAILABLE).
 pub fn check_now() -> Result<Option<Release>, String> {
-    let r = latest()?;
-    let newer = crate::catalog::newer(&r.version, CURRENT).then_some(r);
+    let newer = query_newer()?;
     let mut s = load_state();
     s.checked = now();
     if let Some(r) = &newer {

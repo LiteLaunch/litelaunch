@@ -66,6 +66,39 @@ fn fetch(src: &str) -> Result<Vec<u8>, String> {
     Ok(out.stdout)
 }
 
+/// Optional offline package next to the executable. Never resolve a package from the working directory.
+pub fn bundled_steam() -> Option<Entry> {
+    let dir = std::env::current_exe().ok()?.parent()?.join("optional");
+    let mut entry: Entry = serde_json::from_slice(&std::fs::read(dir.join("steam.json")).ok()?).ok()?;
+    let dll = dir.join("steam.dll");
+    if entry.id != "steam" || entry.sha256.len() != 64 || !dll.is_file() { return None; }
+    entry.download = dll.to_str()?.into();
+    let icon = dir.join("steam.png");
+    if icon.is_file() { entry.icon = icon.to_string_lossy().into_owned(); }
+    Some(entry)
+}
+
+#[test]
+#[ignore = "requires a packaged test binary and an isolated APPDATA"]
+fn steam_package() {
+    let dir = crate::config::dir();
+    assert!(dir.parent().unwrap().file_name().unwrap().to_string_lossy().starts_with("ll-steam-test-"));
+    let entry = bundled_steam().unwrap();
+    install(&entry).unwrap();
+    let installed = crate::plugins::describe_all();
+    assert_eq!(installed.plugins[0].0, "steam");
+    assert_eq!(installed.plugins[0].1.defaults["keyword"], "st");
+    let disabled = ["steam".to_owned()].into_iter().collect();
+    assert!(crate::plugins::load_all(&disabled).0.is_empty());
+    let (active,errors) = crate::plugins::load_all(&Default::default());
+    assert!(errors.is_empty());
+    assert_eq!(active.len(),1);
+    let png = std::fs::read(&entry.icon).unwrap();
+    assert!(png.starts_with(b"\x89PNG"));
+    assert_eq!(std::fs::read(active[0].info.icon.as_ref().unwrap()).unwrap(), png);
+    assert!(active[0].query(&active[0].info.defaults, "test").unwrap().slow.is_some());
+}
+
 pub fn load(src: &str) -> Result<Catalog, String> {
     let bytes = fetch(src)?;
     let text = String::from_utf8_lossy(&bytes);

@@ -9,6 +9,8 @@ pub(super) struct Job {
 }
 
 pub(super) enum JobKind {
+    Bookmarks(String),
+    Everything(String),
     Py {
         /// Index into the config's Flow plugins.
         plugin: usize,
@@ -30,13 +32,17 @@ pub(super) fn spawn_py_worker(hwnd: HWND, seq: Arc<AtomicU64>, child: Arc<Mutex<
     std::thread::spawn(move || {
         while let Ok(mut job) = rx.recv() {
             // Debounce: wait until typing pauses, keep only the newest job.
-            while let Ok(j) = rx.recv_timeout(Duration::from_millis(250)) {
-                job = j;
+            loop {
+                let ms=if matches!(job.kind,JobKind::Everything(_)){90}else{250};
+                let Ok(next)=rx.recv_timeout(Duration::from_millis(ms)) else {break};
+                job=next;
             }
             if job.seq != seq.load(Ordering::SeqCst) {
                 continue;
             }
             let (name, r) = match job.kind {
+                JobKind::Bookmarks(text) => ("Закладки".into(), crate::browser_search::bookmarks(&text, &seq, job.seq)),
+                JobKind::Everything(text)=>("Everything".to_string(),crate::everything::search(HWND(h as _),&text,&seq,job.seq)),
                 JobKind::Py { plugin, config, settings, text } => {
                     let r = pyplugin::query(&crate::python::current().0, &config, &text, &settings, &child);
                     (config.name, r.map(|results| crate::search::py_items(plugin, results)))

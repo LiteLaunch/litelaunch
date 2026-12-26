@@ -15,6 +15,7 @@ try {
     foreach ($dir in Get-ChildItem plugins -Directory) {
         if (-not (Test-Path (Join-Path $dir.FullName 'plugin.json'))) { continue }
         $id = (Get-Content (Join-Path $dir.FullName 'plugin.json') -Raw -Encoding UTF8 | ConvertFrom-Json).id
+        if ($id -eq "steam") { continue } # Shipped in the launcher release.
         if ($Only -and $id -notin $Only) { continue }
         $version = (Select-String (Join-Path $dir.FullName 'Cargo.toml') -Pattern '^version\s*=\s*"(.+)"').Matches[0].Groups[1].Value
         $repo = "LiteLaunch/litelaunch-$id"

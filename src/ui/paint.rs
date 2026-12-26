@@ -36,11 +36,11 @@ impl State {
     /// Results reachable with Alt+1..N: the first `max_results` of the list (at most 9),
     /// wherever the list is scrolled.
     pub(super) fn shortcut_rows(&self) -> usize {
-        self.items.len().min(self.engine.cfg.max_results).min(9)
+        self.visible_rows().min(9)
     }
 
     pub(super) fn visible_rows(&self) -> usize {
-        self.items.len().min(self.engine.cfg.max_results)
+        self.items.len().min(self.engine.cfg.max_results).min(if self.preview.is_some(){3}else{usize::MAX})
     }
 
     pub(super) fn height(&self) -> i32 {
@@ -48,7 +48,7 @@ impl State {
         if rows == 0 {
             self.query_band().1
         } else {
-            self.row_top(rows) + self.px(PAD)
+            self.row_top(rows) + self.px(PAD) + if self.preview.is_some(){ self.px(preview::HEIGHT) }else{0}
         }
     }
 
@@ -200,6 +200,22 @@ impl State {
                 }
             }
 
+            if self.preview.is_some() && !self.items.is_empty() {
+                let top = self.row_top(self.visible_rows()) + self.px(PAD);
+                let p = self.px(16.0);
+                let mut header=RECT{left:p,top:top+p/2,right:rc.right-p,bottom:top+p*2};
+                let mut body=RECT{left:p,top:header.bottom+self.px(4.0),right:header.right,bottom:rc.bottom-p/2};
+                super::center_gdi::fill(mem,RECT{left:p,top,right:header.right,bottom:top+1},self.theme.line,0);
+                if let (Some(panel),Some(item))=(&mut self.preview,self.items.get(self.sel)){
+                    SelectObject(mem,self.fonts.sub.into());
+                    SetTextColor(mem,COLORREF(self.theme.accent));
+                    let mut title:Vec<u16>=format!("F1  ·  {}",item.title).encode_utf16().collect();
+                    DrawTextW(mem,&mut title,&mut header,DT_NOPREFIX|DT_SINGLELINE|DT_END_ELLIPSIS|DT_VCENTER);
+                    SetTextColor(mem,COLORREF(self.theme.text));
+                    let mut text:Vec<u16>=panel.update(item).encode_utf16().collect();
+                    DrawTextW(mem,&mut text,&mut body,DT_NOPREFIX|DT_WORDBREAK|DT_EDITCONTROL|DT_EXPANDTABS);
+                }
+            }
             let _ = BitBlt(hdc, 0, 0, rc.right, rc.bottom, Some(mem), 0, 0, SRCCOPY);
             SelectObject(mem, old_bmp);
             let _ = DeleteObject(bmp.into());

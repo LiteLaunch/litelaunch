@@ -2,11 +2,16 @@
 //! LiteLaunch: a native keystroke launcher. One Win32 window painted with GDI, a tray icon,
 //! a global hotkey. Python plugins run only while a query for them is in flight.
 
+mod address;
 mod apps;
+mod system_actions;
 mod calc;
 mod catalog;
 mod clip;
 mod config;
+mod browser_search;
+mod windows_settings;
+mod everything;
 mod icons;
 mod plugins;
 mod procs;
@@ -14,7 +19,6 @@ mod pyplugin;
 mod python;
 mod search;
 mod shell;
-mod steam;
 mod ui;
 mod update;
 // Shared with the plugins through the SDK.
@@ -38,11 +42,10 @@ fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // Separate processes beside the launcher, not instances of it.
     match args.first().map(String::as_str) {
-        // The plugin manager window.
-        Some("--plugins") => {
-            if let Err(e) = ui::run_manager() {
-                let msg = windows::core::HSTRING::from(format!("LiteLaunch: {e}"));
-                unsafe { MessageBoxW(None, &msg, w!("LiteLaunch"), MB_ICONERROR) };
+        Some("--settings" | "--plugins") => {
+            let page = if args[0] == "--plugins" { "plugins" } else { args.get(1).map_or("general", String::as_str) };
+            if let Err(e) = ui::run_settings(page) {
+                unsafe { MessageBoxW(None, &windows::core::HSTRING::from(e), w!("LiteLaunch"), MB_ICONERROR) };
             }
             return;
         }

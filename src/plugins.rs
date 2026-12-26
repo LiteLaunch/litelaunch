@@ -26,9 +26,9 @@ pub fn dir() -> PathBuf {
 
 /// Loads and initializes every plugin in `dir()`. A folder whose DLL is missing, broken or built
 /// for another interface version is skipped (and reported in the returned errors).
-pub fn load_all() -> (Vec<Native>, Vec<String>) {
+pub fn load_all(disabled: &std::collections::BTreeSet<String>) -> (Vec<Native>, Vec<String>) {
     crate::catalog::cleanup();
-    let (found, errors) = load_dir();
+    let (found, errors) = load_dir(|id| !disabled.contains(id));
     for n in &found {
         // Unpacks the plugin's files (milliseconds when nothing changed); before the first query,
         // so its icons exist when the results are drawn.
@@ -46,11 +46,11 @@ pub struct Installed {
 }
 
 pub fn describe_all() -> Installed {
-    let (found, errors) = load_dir();
+    let (found, errors) = load_dir(|_| true);
     Installed { plugins: found.into_iter().map(|n| (n.id, n.info)).collect(), errors }
 }
 
-fn load_dir() -> (Vec<Native>, Vec<String>) {
+fn load_dir(enabled: impl Fn(&str) -> bool) -> (Vec<Native>, Vec<String>) {
     let mut found = Vec::new();
     let mut errors = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir()) else { return (found, errors) };
@@ -58,6 +58,7 @@ fn load_dir() -> (Vec<Native>, Vec<String>) {
     folders.sort();
     for folder in folders {
         let id = folder.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        if !enabled(&id) { continue; }
         let dll = folder.join(format!("{id}.dll"));
         if !dll.is_file() {
             continue;

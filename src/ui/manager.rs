@@ -1,5 +1,4 @@
-//! The plugin manager: `litelaunch --plugins`, a window in a process of its own, so it costs the
-//! launcher nothing while closed. Lists installed plugins, the ones in the catalog
+//! Plugin page of the settings center. Combines installed plugins, the catalog
 //! (plugins.json, see catalog.rs) and the built-in ones, with details and buttons to install,
 //! update, remove, or turn a built-in one on and off.
 //!
@@ -8,6 +7,7 @@
 //! itself (`litelaunch --plugin-info` tells it what is installed), so it never holds them.
 
 use super::*;
+use super::center_gdi::{MFonts, fill, text};
 use crate::catalog::{self, Catalog, Entry};
 use crate::plugins::Installed;
 use litelaunch_plugin::Info;
@@ -27,8 +27,6 @@ static ICONS_IN: Mutex<Option<HashMap<String, String>>> = Mutex::new(None);
 static DONE_IN: Mutex<Option<std::result::Result<String, String>>> = Mutex::new(None);
 
 // Layout in DIPs.
-const WIDTH: f32 = 880.0;
-const HEIGHT: f32 = 580.0;
 const LIST_W: f32 = 300.0;
 const PAD: f32 = 8.0;
 const HEAD_H: f32 = 34.0;
@@ -40,8 +38,11 @@ const STATUS_H: f32 = 30.0;
 /// Built-in features with a keyword: they can be turned off (the keyword cleared) and on.
 #[derive(Clone, Copy, PartialEq)]
 enum Builtin {
+    Bookmarks,
+    Web,
+    WindowsSettings,
+    Everything,
     Kill,
-    Steam,
     Clip,
     Shell,
 }
@@ -50,7 +51,10 @@ impl Builtin {
     fn default_keyword(self) -> &'static str {
         match self {
             Builtin::Kill => "kill",
-            Builtin::Steam => "st",
+            Builtin::Bookmarks => "bm",
+            Builtin::Web => "web",
+            Builtin::WindowsSettings => "win",
+            Builtin::Everything => "f",
             Builtin::Clip => "cb",
             Builtin::Shell => ">",
         }
@@ -59,7 +63,10 @@ impl Builtin {
     fn keyword(self, cfg: &mut Config) -> &mut String {
         match self {
             Builtin::Kill => &mut cfg.kill_keyword,
-            Builtin::Steam => &mut cfg.steam_keyword,
+            Builtin::Bookmarks => &mut cfg.bookmarks_keyword,
+            Builtin::Web => &mut cfg.web_keyword,
+            Builtin::WindowsSettings => &mut cfg.windows_settings_keyword,
+            Builtin::Everything => &mut cfg.everything_keyword,
             Builtin::Clip => &mut cfg.clip_keyword,
             Builtin::Shell => &mut cfg.shell_keyword,
         }
@@ -67,10 +74,53 @@ impl Builtin {
 }
 
 #[derive(Clone)]
+enum Target {
+    Keyword(Builtin),
+    Calculator,
+    Installed(String),
+}
+
+impl Target {
+    fn set(&self, cfg: &mut Config, on: bool) {
+        match self {
+            Self::Keyword(b) => *b.keyword(cfg) = if on { b.default_keyword().into() } else { String::new() },
+            Self::Calculator => cfg.calculator_enabled = on,
+            Self::Installed(id) => {
+                if on { cfg.disabled_plugins.remove(id); }
+                else { cfg.disabled_plugins.insert(id.clone()); }
+            }
+        }
+    }
+
+    fn button(self, name: &str, on: bool) -> (String, Btn, bool) {
+        (if on { "Выключить" } else { "Включить" }.into(), Btn::Toggle(self, name.into(), !on), !on)
+    }
+}
+
+#[test]
+fn installed_toggle_preserves_settings() {
+    let mut cfg: Config = serde_json::from_str("{}").unwrap();
+    assert!(cfg.calculator_enabled && cfg.disabled_plugins.is_empty());
+    let saved = serde_json::json!({"keyword":"custom","options":[1,2]});
+    cfg.plugin_settings.insert("yad".into(), saved.clone());
+    let yad = Target::Installed("yad".into());
+    yad.set(&mut cfg, false);
+    Target::Installed("vd".into()).set(&mut cfg, false);
+    Target::Calculator.set(&mut cfg, false);
+    let mut cfg: Config = serde_json::from_value(serde_json::to_value(cfg).unwrap()).unwrap();
+    assert!(!cfg.calculator_enabled && cfg.disabled_plugins.contains("yad"));
+    yad.set(&mut cfg, true);
+    assert!(!cfg.disabled_plugins.contains("yad") && cfg.disabled_plugins.contains("vd"));
+    assert_eq!(cfg.plugin_settings["yad"], saved);
+}
+
+#[derive(Clone)]
 enum Btn {
     Install(Entry),
     Remove(String, String),
-    Toggle(Builtin, String, bool),
+    WebOptions,
+    SaveWeb(String, String),
+    Toggle(Target, String, bool),
     Open(String),
     Retry,
 }
@@ -109,43 +159,6 @@ enum Row {
     Card(usize),
 }
 
-struct MFonts {
-    big: HFONT,
-    name: HFONT,
-    body: HFONT,
-    small: HFONT,
-    head: HFONT,
-    glyph: HFONT,
-    big_glyph: HFONT,
-}
-
-impl MFonts {
-    fn new(scale: f32) -> Self {
-        let make = |px: f32, weight: i32, face: PCWSTR| unsafe {
-            CreateFontW(-(px * scale).round() as i32, 0, 0, 0, weight, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY, 0, face)
-        };
-        let ui = w!("Segoe UI");
-        let icons = w!("Segoe Fluent Icons");
-        Self {
-            big: make(22.0, 600, ui),
-            name: make(14.0, 400, ui),
-            body: make(13.5, 400, ui),
-            small: make(12.0, 400, ui),
-            head: make(12.0, 600, ui),
-            glyph: make(18.0, 400, icons),
-            big_glyph: make(26.0, 400, icons),
-        }
-    }
-
-    fn delete(&self) {
-        for f in [self.big, self.name, self.body, self.small, self.head, self.glyph, self.big_glyph] {
-            unsafe {
-                let _ = DeleteObject(f.into());
-            }
-        }
-    }
-}
-
 enum Load<T> {
     Loading,
     Ready(T),
@@ -161,6 +174,8 @@ struct M {
     big_icons: Icons,
     cfg: Config,
     installed: Option<Installed>,
+    web: super::web_options::Fields,
+    bundled: Option<Entry>,
     catalog: Load<Catalog>,
     catalog_icons: HashMap<String, String>,
     cards: Vec<Card>,
@@ -205,25 +220,8 @@ impl M {
         (dip * self.scale).round() as i32
     }
 
-    fn apply_theme(&mut self) {
-        let system_dark = !apps_use_light_theme();
-        let (theme, dark) = match self.cfg.theme.as_str() {
-            "light" => (LIGHT, false),
-            "dark" => (DARK, true),
-            "amoled" => (AMOLED, true),
-            "windows" => (windows_theme(system_dark), system_dark),
-            _ => (if system_dark { DARK } else { LIGHT }, system_dark),
-        };
-        self.theme = theme;
-        let on: BOOL = dark.into();
-        unsafe {
-            let _ = DwmSetWindowAttribute(self.hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &on as *const _ as _, size_of::<BOOL>() as u32);
-        }
-    }
-
     fn apply_dpi(&mut self) {
         self.scale = unsafe { GetDpiForWindow(self.hwnd) } as f32 / 96.0;
-        self.fonts.delete();
         self.fonts = MFonts::new(self.scale);
         self.icons.reset(self.px(ICON));
         self.big_icons.reset(self.px(BIG_ICON));
@@ -243,6 +241,12 @@ impl M {
         let installed = self.installed.as_ref().map(|i| i.plugins.clone()).unwrap_or_default();
         for (id, info) in &installed {
             cards.push(self.installed_card(id, info));
+        }
+        if let Some(e) = &self.bundled
+            && self.entry(&e.id).is_none()
+            && !installed.iter().any(|(id,_)| id == &e.id)
+        {
+            cards.push(self.available_card(e));
         }
         match &self.catalog {
             Load::Loading => cards.push(Card {
@@ -301,7 +305,7 @@ impl M {
     }
 
     fn installed_card(&self, id: &str, info: &Info) -> Card {
-        let entry = self.entry(id).cloned();
+        let entry = self.entry(id).or_else(|| self.bundled.as_ref().filter(|e| e.id == id)).cloned();
         let keyword = self
             .cfg
             .plugin_settings
@@ -312,7 +316,8 @@ impl M {
             .unwrap_or_default()
             .to_string();
         let update = entry.as_ref().filter(|e| catalog::newer(&e.version, &info.version) && e.abi == litelaunch_plugin::ABI);
-        let mut buttons = Vec::new();
+        let on = !self.cfg.disabled_plugins.contains(id);
+        let mut buttons = vec![Target::Installed(id.into()).button(&info.name, on)];
         if let Some(e) = update {
             buttons.push((format!("Обновить до {}", e.version), Btn::Install(e.clone()), true));
         }
@@ -340,13 +345,17 @@ impl M {
             section: Section::Installed,
             name: info.name.clone(),
             sub: match update {
+                _ if !on => format!("{} · выключен", info.version),
                 Some(e) => format!("Есть обновление: {}", e.version),
-                None => format!("{} · {}", info.version, if keyword.is_empty() { "выключен" } else { &keyword }),
+                None => format!("{} · {}", info.version, if keyword.is_empty() { "без ключевого слова" } else { &keyword }),
             },
-            icon: info.icon.clone().filter(|p| std::path::Path::new(p).is_file()),
+            icon: info.icon.clone().filter(|p| std::path::Path::new(p).is_file())
+                .or_else(|| self.catalog_icon(id)),
             glyph: Some('\u{EA86}'),
             head: format!("Версия {} · {kw}", info.version),
             status: match update {
+                Some(e) if !on => format!("Выключен · доступно обновление {}", e.version),
+                None if !on => "Выключен".into(),
                 Some(e) => format!("Доступно обновление: {} → {}", info.version, e.version),
                 None => "Установлен".into(),
             },
@@ -355,6 +364,12 @@ impl M {
             meta,
             buttons,
         }
+    }
+
+    fn catalog_icon(&self, id: &str) -> Option<String> {
+        self.catalog_icons.get(id).cloned().or_else(|| {
+            self.bundled.as_ref().filter(|e| e.id == id && !e.icon.is_empty()).map(|e| e.icon.clone())
+        })
     }
 
     fn available_card(&self, e: &Entry) -> Card {
@@ -379,7 +394,7 @@ impl M {
             section: Section::Available,
             name: e.name.clone(),
             sub: e.description.clone(),
-            icon: self.catalog_icons.get(&e.id).cloned(),
+            icon: self.catalog_icon(&e.id),
             glyph: Some('\u{EA86}'),
             head: format!("Версия {} · ключевое слово «{}»", e.version, e.keyword),
             status: if compatible { "Не установлен".into() } else { "Нужна более новая версия LiteLaunch".into() },
@@ -391,19 +406,21 @@ impl M {
     }
 
     fn builtin_cards(&self) -> Vec<Card> {
-        let fixed = |key: &str, name: &str, sub: &str, glyph: char, body: &str| Card {
+        let fixed = |key: &str, enabled: Option<bool>, name: &str, sub: &str, glyph: char, body: &str| Card {
             key: format!("b:{key}"),
             section: Section::Builtin,
             name: name.into(),
-            sub: sub.into(),
+            sub: if enabled == Some(false) { "выключен".into() } else { sub.into() },
             icon: None,
             glyph: Some(glyph),
             head: "Встроен в LiteLaunch · без ключевого слова".into(),
-            status: "Всегда включён".into(),
+            status: match enabled { None => "Всегда включён", Some(true) => "Включён", Some(false) => "Выключен" }.into(),
             status_hot: false,
             body: body.into(),
             meta: Vec::new(),
-            buttons: Vec::new(),
+            buttons: if let Some(on) = enabled {
+                vec![Target::Calculator.button(name, on)]
+            } else { Vec::new() },
         };
         let mut cfg = self.cfg.clone();
         let mut switchable = |b: Builtin, name: &str, glyph: char, body: &str| {
@@ -422,23 +439,25 @@ impl M {
                 status_hot: false,
                 body: body.into(),
                 meta: vec!["Ключевое слово можно поменять в config.json (трей → Настройки).".into()],
-                buttons: vec![if on {
-                    ("Выключить".into(), Btn::Toggle(b, name.into(), false), false)
-                } else {
-                    ("Включить".into(), Btn::Toggle(b, name.into(), true), true)
-                }],
+                buttons: {
+                    let mut buttons = vec![Target::Keyword(b).button(name, on)];
+                    if matches!(b, Builtin::Web) {
+                        buttons.insert(0, ("Сохранить".into(), Btn::WebOptions, true));
+                    }
+                    buttons
+                },
             }
         };
         vec![
             fixed(
-                "apps",
+                "apps", None,
                 "Программы",
                 "Поиск по меню «Пуск»",
                 '\u{E71D}',
                 "Ищет программы из меню «Пуск», обычные и из Microsoft Store. Чем чаще вы запускаете программу, тем выше она в списке.\n\nCtrl+Shift+Enter запускает от имени администратора, стрелка вправо открывает меню действий, Ctrl+P закрепляет результат за текущим запросом.",
             ),
             fixed(
-                "calc",
+                "calc", Some(self.cfg.calculator_enabled),
                 "Калькулятор",
                 "2+2*2, sqrt(16)^2",
                 '\u{E8EF}',
@@ -450,7 +469,10 @@ impl M {
                 '\u{E74D}',
                 "Показывает запущенные процессы, сгруппированные по программе и отсортированные по занятой памяти. Enter завершает все экземпляры.",
             ),
-            switchable(Builtin::Steam, "Steam", '\u{E7FC}', "Установленные игры Steam из всех библиотек. Enter запускает игру через Steam."),
+            switchable(Builtin::Bookmarks, "Закладки браузеров", '\u{E734}', "Поиск по названию и адресу в профилях Default браузеров Edge, Chrome, Brave и Яндекс Браузера."),
+            switchable(Builtin::Web, "Поиск в интернете", '\u{E774}', "По умолчанию используется поиск браузера. Выберите другую поисковую систему, задайте свой URL или укажите браузер. Enter открывает результат."),
+            switchable(Builtin::WindowsSettings, "Параметры Windows", '\u{E713}', "Введите префикс, пробел и название раздела, например «звук». Enter открывает выбранную страницу в параметрах Windows."),
+            switchable(Builtin::Everything, "Поиск файлов · Everything", '\u{E8B7}', "Ищет файлы и папки в локальном индексе запущенного Everything. Введите префикс, пробел и часть имени. Enter открывает результат, стрелка вправо показывает действия."),
             switchable(
                 Builtin::Clip,
                 "История буфера обмена",
@@ -539,36 +561,6 @@ impl M {
 }
 
 // ---------- painting ----------
-
-unsafe fn fill(hdc: HDC, r: RECT, color: u32, radius: i32) {
-    unsafe {
-        let brush = CreateSolidBrush(COLORREF(color));
-        if radius == 0 {
-            FillRect(hdc, &r, brush);
-        } else {
-            let ob = SelectObject(hdc, brush.into());
-            let op = SelectObject(hdc, GetStockObject(NULL_PEN));
-            let _ = RoundRect(hdc, r.left, r.top, r.right + 1, r.bottom + 1, radius, radius);
-            SelectObject(hdc, op);
-            SelectObject(hdc, ob);
-        }
-        let _ = DeleteObject(brush.into());
-    }
-}
-
-/// Draws text; returns its height.
-unsafe fn text(hdc: HDC, font: HFONT, color: u32, s: &str, mut r: RECT, flags: DRAW_TEXT_FORMAT) -> i32 {
-    // An empty slice has a dangling pointer, which DrawTextW reads: nothing to draw anyway.
-    if s.is_empty() {
-        return 0;
-    }
-    unsafe {
-        let mut w = enc(s);
-        SelectObject(hdc, font.into());
-        SetTextColor(hdc, COLORREF(color));
-        DrawTextW(hdc, &mut w, &mut r, flags | DT_NOPREFIX)
-    }
-}
 
 /// Size of wrapped text in a box `width` wide.
 unsafe fn measure(hdc: HDC, font: HFONT, s: &str, width: i32, flags: DRAW_TEXT_FORMAT) -> (i32, i32) {
@@ -670,6 +662,8 @@ impl M {
     }
 
     unsafe fn paint_details(&mut self, hdc: HDC, rc: RECT) {
+        let web = self.selected_card().is_some_and(|c| c.key=="b:web");
+        if !web { self.web.hide(self.hwnd); }
         self.btn_rects.clear();
         let Some(ci) = (match self.rows.get(self.sel) {
             Some(Row::Card(i)) => Some(*i),
@@ -694,7 +688,9 @@ impl M {
             text(hdc, self.fonts.small, self.theme.muted, &card.head, RECT { left: tx, top: y + self.px(30.0), right, bottom: y + big }, DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
             y += big + self.px(20.0);
 
-            if !card.status.is_empty() {
+            if web {
+                y = self.web.paint(self.hwnd,hdc,RECT { left, top:y, right:right.min(left+self.px(680.0)), bottom },self.scale,self.theme,&self.fonts,self.busy.is_some());
+            } else if !card.status.is_empty() {
                 let color = if card.status_hot { self.theme.accent } else { self.theme.muted };
                 let h = text(hdc, self.fonts.body, color, &format!("● {}", card.status), RECT { left, top: y, right, bottom }, DT_SINGLELINE);
                 y += h + self.px(14.0);
@@ -706,6 +702,10 @@ impl M {
                 let off = self.busy.is_some();
                 for (bi, (label, _, primary)) in card.buttons.iter().enumerate() {
                     let (tw, _) = measure(hdc, self.fonts.body, label, 10_000, DT_SINGLELINE);
+                    if x > left && x + tw + self.px(32.0) > right {
+                        x = left;
+                        y += bh + self.px(8.0);
+                    }
                     let r = RECT { left: x, top: y, right: x + tw + self.px(32.0), bottom: y + bh };
                     let hover = self.hover_btn == Some(bi) && !off;
                     let (bg, fg) = if *primary {
@@ -724,6 +724,13 @@ impl M {
                 y += bh + self.px(22.0);
             }
 
+            if web {
+                if y + self.px(18.0) <= bottom {
+                    let note = if self.cfg.web_keyword.is_empty() { "Веб-поиск выключен" } else { "Enter открывает запрос в выбранном браузере" };
+                    text(hdc,self.fonts.small,self.theme.muted,note,RECT{left,top:y,right,bottom},DT_WORDBREAK);
+                }
+                return;
+            }
             let width = right - left;
             if !card.body.is_empty() {
                 let (_, h) = measure(hdc, self.fonts.body, &card.body, width, DT_WORDBREAK);
@@ -824,6 +831,17 @@ fn start_launcher() {
 
 fn run_button(hwnd: HWND, btn: Btn) {
     match btn {
+        Btn::WebOptions => {
+            match with_m(|m| m.web.values(hwnd)) {
+                Some(Ok((template,browser))) => run_button(hwnd,Btn::SaveWeb(template,browser)),
+                Some(Err(message)) => {
+                    with_m(|m| m.status=Some((message,true)));
+                    invalidate(hwnd);
+                }
+                None => {}
+            }
+            return;
+        }
         Btn::Open(target) => {
             shell_open(&target, w!("open"));
             return;
@@ -852,6 +870,7 @@ fn run_button(hwnd: HWND, btn: Btn) {
     let busy = match &btn {
         Btn::Install(e) => format!("Устанавливаю {} {}", e.name, e.version),
         Btn::Remove(_, name) => format!("Удаляю {name}"),
+        Btn::SaveWeb(..) => "Сохраняю настройки поиска".into(),
         Btn::Toggle(_, name, on) => format!("{} {name}", if *on { "Включаю" } else { "Выключаю" }),
         _ => String::new(),
     };
@@ -867,11 +886,27 @@ fn run_button(hwnd: HWND, btn: Btn) {
         let r = match btn {
             Btn::Install(e) => catalog::install(&e).map(|_| format!("{} {} установлен, LiteLaunch перезапущен", e.name, e.version)),
             Btn::Remove(id, name) => catalog::remove(&id).map(|_| format!("{name} удалён")),
-            Btn::Toggle(b, name, on) => {
+            operation @ (Btn::Toggle(..) | Btn::SaveWeb(..)) => {
                 let mut cfg = config::load();
-                *b.keyword(&mut cfg) = if on { b.default_keyword().to_string() } else { String::new() };
-                config::save(&cfg);
-                Ok(format!("{name} {}", if on { "включён" } else { "выключен" }))
+                if cfg.read_only {
+                    Err("Не удалось прочитать config.json. Изменения не сохранены.".into())
+                } else {
+                    let message = match operation {
+                        Btn::Toggle(b,name,on) => {
+                            b.set(&mut cfg,on);
+                            format!("{name} {}", if on { "включён" } else { "выключен" })
+                        }
+                        Btn::SaveWeb(template,browser) => {
+                            cfg.web_template = template;
+                            cfg.web_browser = browser;
+                            "Настройки веб-поиска сохранены".into()
+                        }
+                        _ => unreachable!(),
+                    };
+                    serde_json::to_vec_pretty(&cfg).map_err(|e| e.to_string())
+                        .and_then(|bytes| config::atomic_write(&config::path(), &bytes).map_err(|e| e.to_string()))
+                        .map(|_| message)
+                }
             }
             _ => Ok(String::new()),
         };
@@ -896,6 +931,39 @@ fn click_button(hwnd: HWND, i: usize) {
     }
 }
 
+#[cfg(test)]
+pub(super) fn check_inline_web(hwnd: HWND) {
+    unsafe {
+        let visible = |id| GetWindowLongW(GetDlgItem(Some(hwnd),id).unwrap(),GWL_STYLE) as u32 & WS_VISIBLE.0 != 0;
+        let paint = |key:&str| {
+            let dc = GetDC(Some(hwnd));
+            with_m(|m| {
+                m.sel=m.rows.iter().position(|row| matches!(row,Row::Card(i) if m.cards[*i].key==key)).unwrap();
+                m.paint(dc);
+                if key=="b:web" {
+                    assert!(m.btn_rects.len()==2 && m.btn_rects.iter().all(|(r,_)|r.bottom<=m.list_bottom() && r.right<=m.client().right));
+                }
+            }).unwrap();
+            ReleaseDC(Some(hwnd),dc);
+        };
+        paint("b:web");
+        assert!(visible(301) && visible(302) && !visible(303) && !visible(304));
+        SendDlgItemMessageW(hwnd,301,CB_SETCURSEL,WPARAM(4),LPARAM(0));
+        let n=SendDlgItemMessageW(hwnd,302,CB_GETCOUNT,WPARAM(0),LPARAM(0)).0;
+        SendDlgItemMessageW(hwnd,302,CB_SETCURSEL,WPARAM(n as usize-1),LPARAM(0));
+        paint("b:web");
+        assert!(visible(303) && visible(304));
+        assert!(with_m(|m|m.web.values(hwnd)).unwrap().is_err());
+        SetDlgItemTextW(hwnd,303,w!("https://example.org/?q={q}")).unwrap();
+        SendDlgItemMessageW(hwnd,302,CB_SETCURSEL,WPARAM(0),LPARAM(0));
+        paint("b:calc");
+        assert!(!(301..=304).any(visible));
+        paint("b:web");
+        assert!(visible(303) && !visible(304));
+        assert_eq!(with_m(|m|m.web.values(hwnd)).unwrap().unwrap(),("https://example.org/?q={q}".into(),String::new()));
+    }
+}
+
 // ---------- window ----------
 
 unsafe extern "system" fn mproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -910,18 +978,20 @@ unsafe extern "system" fn mproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             }
             LRESULT(0)
         }
+        WM_DRAWITEM | WM_CTLCOLORLISTBOX | WM_CTLCOLOREDIT => unsafe {
+            GetParent(hwnd).map(|p|SendMessageW(p,msg,Some(wp),Some(lp))).unwrap_or_default()
+        },
+        WM_COMMAND => {
+            if matches!(wp.0 as u16,301..=304) { invalidate(hwnd); }
+            LRESULT(0)
+        }
         WM_ERASEBKGND => LRESULT(1),
         WM_SIZE => {
             with_m(|m| m.clamp_scroll());
             invalidate(hwnd);
             LRESULT(0)
         }
-        WM_GETMINMAXINFO => {
-            let scale = with_m(|m| m.scale).unwrap_or(1.0);
-            let info = unsafe { &mut *(lp.0 as *mut MINMAXINFO) };
-            info.ptMinTrackSize = POINT { x: (640.0 * scale) as i32, y: (420.0 * scale) as i32 };
-            LRESULT(0)
-        }
+        WM_GETDLGCODE => LRESULT((DLGC_WANTARROWS | DLGC_WANTALLKEYS) as isize),
         WM_MOUSEMOVE => {
             let (x, y) = xy();
             let changed = with_m(|m| {
@@ -962,6 +1032,7 @@ unsafe extern "system" fn mproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
             LRESULT(0)
         }
         WM_LBUTTONDOWN => {
+            unsafe { let _ = SetFocus(Some(hwnd)); }
             let (x, y) = xy();
             enum Hit {
                 Row,
@@ -1012,7 +1083,9 @@ unsafe extern "system" fn mproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                 }
                 VK_RETURN => click_button(hwnd, 0),
                 VK_ESCAPE => unsafe {
-                    let _ = DestroyWindow(hwnd);
+                    if let Ok(parent) = GetParent(hwnd) {
+                        let _ = PostMessageW(Some(parent), WM_CLOSE, WPARAM(0), LPARAM(0));
+                    }
                 },
                 _ => {}
             }
@@ -1062,127 +1135,66 @@ unsafe extern "system" fn mproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) ->
                     Ok(s) => (s, false),
                     Err(e) => (e, true),
                 });
-                m.cfg = config::load();
+                m.cfg = crate::util::read_json(&config::path()).and_then(|v| serde_json::from_value(v).ok()).unwrap_or_else(|| m.cfg.clone());
             });
             load_installed(hwnd);
             invalidate(hwnd);
             LRESULT(0)
         }
-        WM_SETTINGCHANGE => {
-            with_m(|m| m.apply_theme());
-            invalidate(hwnd);
-            LRESULT(0)
-        }
-        WM_DPICHANGED => {
-            let r = unsafe { &*(lp.0 as *const RECT) };
-            unsafe {
-                let _ = SetWindowPos(hwnd, None, r.left, r.top, r.right - r.left, r.bottom - r.top, SWP_NOZORDER | SWP_NOACTIVATE);
-            }
-            with_m(|m| m.apply_dpi());
-            invalidate(hwnd);
-            LRESULT(0)
-        }
         WM_DESTROY => {
-            unsafe { PostQuitMessage(0) };
+            MS.with(|s| { s.borrow_mut().take(); });
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
     }
 }
 
-/// `litelaunch --plugins`: runs the manager window until it is closed.
-pub fn run_manager() -> Result<()> {
+pub(super) fn busy() -> bool {
+    with_m(|m| m.busy.is_some()).unwrap_or(false)
+}
+
+pub(super) fn refresh_view(theme: Theme) {
+    with_m(|m| {
+        if m.scale != unsafe { GetDpiForWindow(m.hwnd) } as f32 / 96.0 { m.apply_dpi(); }
+        m.theme = theme;
+        invalidate(m.hwnd);
+    });
+}
+
+/// Created lazily, kept alive while another page is visible.
+pub(super) fn create(parent: HWND, cfg: Config) -> Result<HWND> {
     unsafe {
-        // One manager at a time: a second start brings the first one up.
-        if let Ok(h) = FindWindowW(MCLASS, None) {
-            if IsIconic(h).as_bool() {
-                let _ = ShowWindow(h, SW_RESTORE);
-            }
-            let _ = SetForegroundWindow(h);
-            return Ok(());
-        }
-        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         let instance = GetModuleHandleW(None)?;
-        let icon = LoadIconW(Some(instance.into()), PCWSTR(1 as _)).unwrap_or_default();
         let wc = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(mproc),
             hInstance: instance.into(),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
-            hIcon: icon,
-            hIconSm: icon,
             lpszClassName: MCLASS,
             ..Default::default()
         };
         RegisterClassExW(&wc);
-        let hwnd = CreateWindowExW(
-            WINDOW_EX_STYLE(0),
-            MCLASS,
-            w!("Плагины LiteLaunch"),
-            WS_OVERLAPPEDWINDOW & !WS_MAXIMIZEBOX,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            WIDTH as i32,
-            HEIGHT as i32,
-            None,
-            None,
-            Some(instance.into()),
-            None,
-        )?;
+        let hwnd = CreateWindowExW(WS_EX_CONTROLPARENT, MCLASS, w!("Плагины"),
+            WS_CHILD | WS_TABSTOP | WS_CLIPCHILDREN, 0, 0, 1, 1, Some(parent), None, Some(instance.into()), None)?;
         let scale = GetDpiForWindow(hwnd) as f32 / 96.0;
-        let cfg = config::load();
         let mut m = M {
-            hwnd,
-            scale,
-            theme: LIGHT,
-            fonts: MFonts::new(scale),
+            hwnd, scale, theme: LIGHT, fonts: MFonts::new(scale),
             icons: Icons::new((ICON * scale).round() as i32),
             big_icons: Icons::new((BIG_ICON * scale).round() as i32),
-            cfg,
-            installed: None,
-            catalog: Load::Loading,
-            catalog_icons: HashMap::new(),
-            cards: Vec::new(),
-            rows: Vec::new(),
-            sel: 0,
-            scroll: 0,
-            hover_row: None,
-            hover_btn: None,
-            btn_rects: Vec::new(),
-            busy: None,
-            status: None,
+            web: super::web_options::Fields::create(hwnd,&cfg)?,
+            bundled: catalog::bundled_steam(),
+            cfg, installed: None, catalog: Load::Loading, catalog_icons: HashMap::new(),
+            cards: Vec::new(), rows: Vec::new(), sel: 0, scroll: 0, hover_row: None,
+            hover_btn: None, btn_rects: Vec::new(), busy: None, status: None,
         };
-        m.apply_theme();
         m.rebuild();
         let url = m.catalog_url();
         MS.with(|s| *s.borrow_mut() = Some(m));
-
-        // Centered on the monitor under the cursor. Moving there first lets the window take that
-        // monitor's DPI (WM_DPICHANGED); then it is sized for it and centered by its real size.
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        let mut mi = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
-        let _ = GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mut mi);
-        let wa = mi.rcWork;
-        let _ = SetWindowPos(hwnd, None, wa.left + 1, wa.top + 1, 0, 0, SWP_NOZORDER | SWP_NOSIZE);
-        let scale = with_m(|m| m.scale).unwrap_or(scale);
-        let _ = SetWindowPos(hwnd, None, 0, 0, (WIDTH * scale) as i32, (HEIGHT * scale) as i32, SWP_NOZORDER | SWP_NOMOVE);
-        let mut r = RECT::default();
-        let _ = GetWindowRect(hwnd, &mut r);
-        let (w, h) = (r.right - r.left, r.bottom - r.top);
-        let _ = SetWindowPos(hwnd, None, wa.left + (wa.right - wa.left - w) / 2, wa.top + (wa.bottom - wa.top - h) / 2, 0, 0, SWP_NOZORDER | SWP_NOSIZE);
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
-
-        load_installed(hwnd);
-        load_catalog(hwnd, url);
-
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+        // Hidden window tests exercise the real page without network or profile access.
+        if !cfg!(test) {
+            load_installed(hwnd);
+            load_catalog(hwnd, url);
         }
+        Ok(hwnd)
     }
-    Ok(())
 }

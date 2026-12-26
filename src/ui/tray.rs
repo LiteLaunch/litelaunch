@@ -21,6 +21,19 @@ pub(super) const MENU_UNHIDE: usize = 7;
 pub(super) const MENU_PLUGINS: usize = 8;
 
 pub(super) const MENU_UPDATE: usize = 9;
+const MENU_SETTINGS: usize = 10;
+
+pub(super) fn restart(hwnd: HWND) {
+    let child = std::env::current_exe().and_then(|exe| std::process::Command::new(exe)
+        .args(["--restarted", &std::process::id().to_string()]).spawn());
+    unsafe {
+        if child.is_ok() {
+            let _ = DestroyWindow(hwnd);
+        } else {
+            MessageBoxW(Some(hwnd), w!("Не удалось перезапустить LiteLaunch."), w!("LiteLaunch"), MB_ICONERROR);
+        }
+    }
+}
 
 pub(super) fn tray_data(hwnd: HWND) -> NOTIFYICONDATAW {
     NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: TRAY_ID, ..Default::default() }
@@ -103,21 +116,22 @@ pub(super) fn autostart_enabled() -> bool {
     unsafe { RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, w!("LiteLaunch"), RRF_RT_REG_SZ, None, None, Some(&mut size)).is_ok() }
 }
 
-pub(super) fn set_autostart(on: bool) {
+pub(super) fn set_autostart(on: bool) -> bool {
+    let Ok(exe) = std::env::current_exe() else { return false };
     unsafe {
         let mut key = HKEY::default();
         if RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, None, KEY_SET_VALUE, &mut key).is_err() {
-            return;
+            return false;
         }
-        if on {
-            let exe = std::env::current_exe().unwrap_or_default();
+        let result = if on {
             let v = wide(&format!("\"{}\"", exe.display()));
             let bytes = std::slice::from_raw_parts(v.as_ptr() as *const u8, v.len() * 2);
-            let _ = RegSetValueExW(key, w!("LiteLaunch"), None, REG_SZ, Some(bytes));
+            RegSetValueExW(key, w!("LiteLaunch"), None, REG_SZ, Some(bytes))
         } else {
-            let _ = RegDeleteValueW(key, w!("LiteLaunch"));
-        }
+            RegDeleteValueW(key, w!("LiteLaunch"))
+        };
         let _ = RegCloseKey(key);
+        result.is_ok()
     }
 }
 
@@ -128,7 +142,8 @@ pub(super) fn tray_menu(hwnd: HWND) {
         let _ = AppendMenuW(menu, MF_STRING, MENU_SHOW, w!("Открыть"));
         let _ = AppendMenuW(menu, MF_STRING, MENU_RESCAN, w!("Обновить список программ"));
         let _ = AppendMenuW(menu, MF_STRING, MENU_PLUGINS, w!("Плагины…"));
-        let _ = AppendMenuW(menu, MF_STRING, MENU_CONFIG, w!("Настройки (config.json)"));
+        let _ = AppendMenuW(menu, MF_STRING, MENU_SETTINGS, w!("Настройки…"));
+        let _ = AppendMenuW(menu, MF_STRING, MENU_CONFIG, w!("Открыть config.json"));
         let _ = AppendMenuW(menu, MF_STRING | auto, MENU_AUTOSTART, w!("Запускать при входе"));
         let hidden = with(|s| !s.engine.hidden.0.is_empty()).unwrap_or(false);
         let unhide = if hidden { MF_STRING } else { MF_STRING | MF_GRAYED };
@@ -150,6 +165,7 @@ pub(super) fn tray_menu(hwnd: HWND) {
             MENU_SHOW => show(hwnd, None),
             MENU_RESCAN => rescan_apps(hwnd),
             MENU_PLUGINS => open_manager(),
+            MENU_SETTINGS => open_settings(hwnd),
             MENU_UPDATE => {
                 if crate::update::AVAILABLE.lock().unwrap().is_some() {
                     update_launcher(hwnd);
@@ -158,13 +174,12 @@ pub(super) fn tray_menu(hwnd: HWND) {
                 }
             }
             MENU_CONFIG => shell_open(&config::path().to_string_lossy(), w!("open")),
-            MENU_AUTOSTART => set_autostart(!autostart_enabled()),
-            MENU_RESTART => {
-                let _ = std::process::Command::new(std::env::current_exe().unwrap_or_default())
-                    .args(["--restarted", &std::process::id().to_string()])
-                    .spawn();
-                let _ = DestroyWindow(hwnd);
+            MENU_AUTOSTART => {
+                if !set_autostart(!autostart_enabled()) {
+                    MessageBoxW(Some(hwnd), w!("Не удалось изменить автозапуск."), w!("LiteLaunch"), MB_ICONERROR);
+                }
             }
+            MENU_RESTART => restart(hwnd),
             MENU_EXIT => {
                 let _ = DestroyWindow(hwnd);
             }
